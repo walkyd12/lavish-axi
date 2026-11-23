@@ -1269,3 +1269,4 @@ main.jobs-mode > :not(#jobsPanel) { display: none; }
 #jobsPanel .job-fields { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 10px; font-size: 13px; }
 #jobsPanel .job-fields dt { font-weight: 600; }
 #jobsPanel .job-fields dd { margin: 0; overflow-wrap: anywhere; }
+.topline .theme-toggle { margin-left: auto; margin-right: 8px; }
