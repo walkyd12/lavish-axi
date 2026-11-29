@@ -534,6 +534,10 @@ export async function serve({
     return unique;
   }
   const events = new EventEmitter();
+  // Each open board's agent long-poll holds one feedback/ended/browser-disconnected listener
+  // until it is answered or closed (cleanup() removes it). With more than 10 boards being
+  // watched at once Node logged MaxListenersExceededWarning; it is concurrency, not a leak.
+  events.setMaxListeners(0);
   const watchers = new Map();
   const activePolls = new Map();
   const deliveredFeedback = new Set();
