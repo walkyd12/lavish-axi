@@ -111,15 +111,15 @@ export class SessionStore {
   async findByFile(file) {
     const absolute = await canonicalFile(file);
     return this.runExclusive(async () => {
-      const state = await this.readState();
-      return state.sessions[sessionKey(absolute)] || null;
+      const session = (await this.readStateShared()).sessions[sessionKey(absolute)];
+      return session ? structuredClone(session) : null;
     });
   }
 
   async findByKey(key) {
     return this.runExclusive(async () => {
-      const state = await this.readState();
-      return state.sessions[key] || null;
+      const session = (await this.readStateShared()).sessions[key];
+      return session ? structuredClone(session) : null;
     });
   }
 
@@ -814,6 +814,12 @@ export class SessionStore {
   /** @returns {Promise<any>} */
   async takeFeedback(key) {
     return this.runExclusive(async () => {
+      // Most polls find nothing queued: answer those from the shared view without copying state.
+      const peek = (await this.readStateShared()).sessions[key];
+      if (!peek) return { status: "missing" };
+      if ((peek.prompts || []).length === 0 && !(Array.isArray(peek.artifact_failures) && peek.artifact_failures.length)) {
+        return peek.status === "ended" ? { status: "ended", ended_by: peek.ended_by } : { status: "waiting" };
+      }
       const state = await this.readState();
       const session = state.sessions[key];
       if (!session) {
@@ -1010,6 +1016,22 @@ export class SessionStore {
   // (~0.9 MB, every session); under board traffic that pegged the event loop and the hub
   // took 12-30 s to load. Keep the last parsed state and reuse it while the file is
   // unchanged (same mtime and size). Callers mutate what they get, so hand out a copy.
+  // Read-only view of the cached state: callers must NOT mutate it. Used by hot read paths
+  // (every poll checks its board) so a burst of listener re-arms does not clone the whole
+  // state hundreds of times (11/29: 45 s of structuredClone in a 100 s stall window).
+  async readStateShared() {
+    try {
+      const info = await stat(this.file);
+      const cached = this._stateCache;
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.state;
+    } catch (error) {
+      if (error && error.code === "ENOENT") return { sessions: {} };
+      throw error;
+    }
+    await this.readState();
+    return this._stateCache ? this._stateCache.state : this.readState();
+  }
+
   async readState() {
     try {
       const info = await stat(this.file);
