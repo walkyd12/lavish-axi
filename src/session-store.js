@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -1006,8 +1006,17 @@ export class SessionStore {
     return referenced;
   }
 
+  // Zach 11/29: every request re-read, re-decoded and re-bounded the whole state file
+  // (~0.9 MB, every session); under board traffic that pegged the event loop and the hub
+  // took 12-30 s to load. Keep the last parsed state and reuse it while the file is
+  // unchanged (same mtime and size). Callers mutate what they get, so hand out a copy.
   async readState() {
     try {
+      const info = await stat(this.file);
+      const cached = this._stateCache;
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        return structuredClone(cached.state);
+      }
       const raw = await readFile(this.file, "utf8");
       const parsed = JSON.parse(raw);
       const state = { sessions: parsed.sessions || {} };
@@ -1028,9 +1037,11 @@ export class SessionStore {
         changed = true;
       }
       if (changed) await this.writeState(state);
+      else this._stateCache = { mtimeMs: info.mtimeMs, size: info.size, state: structuredClone(state) };
       return state;
     } catch (error) {
       if (error && error.code === "ENOENT") {
+        this._stateCache = null;
         return { sessions: {} };
       }
       throw error;
@@ -1038,6 +1049,8 @@ export class SessionStore {
   }
 
   async writeState(state) {
+    // The next read re-parses once; never cache our own write (another process may race it).
+    this._stateCache = null;
     await writeFile(this.file, `${JSON.stringify(state, null, 2)}\n`);
   }
 }
