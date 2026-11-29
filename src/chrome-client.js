@@ -915,9 +915,10 @@ function updateSendState() {
   // artifact without disabling annotation mode. Disabling annotation mode closes the
   // SDK card and destroys an unsent draft before delivery has actually succeeded.
   frame.inert = ended || terminalReserved;
-  sendButton.disabled = ended || terminalReserved || agentPresence === "waiting";
-  sendAndEndButton.disabled =
-    ended || Boolean(terminalSubmission?.inFlight) || (agentPresence === "waiting" && !terminalReserved);
+  // Default open (Zach 11/29): many people use a board all day while the agent is busy.
+  // The server queues every note for the next poll, so sending never waits on presence.
+  sendButton.disabled = ended || terminalReserved;
+  sendAndEndButton.disabled = ended || Boolean(terminalSubmission?.inFlight);
   annotationSwitch.disabled = ended || terminalReserved;
   chatInput.disabled = ended || terminalReserved;
   chatAttachButton.disabled = ended || terminalReserved;
@@ -1172,7 +1173,7 @@ function receiptStepHtml(label, at) {
 // that will take the note within milliseconds, and `working` or an external listener is an agent
 // whose next poll will take it.
 function receiptNoteText() {
-  if (agentPresence === "waiting") return "No agent is listening";
+  if (agentPresence === "waiting") return "Queued; delivered when the agent next checks";
   if (agentPresence === "listening") return "Delivering";
   return "Agent is busy; delivered on its next poll";
 }
@@ -1355,7 +1356,7 @@ function setAgentPresence(state) {
   updateSendState();
   renderSheetSummary();
   refreshUnseenReceipts();
-  if (presenceBanner) presenceBanner.hidden = ended || agentPresence !== "waiting";
+  if (presenceBanner) presenceBanner.hidden = true; // default open: sends queue, no lock banner
 
   // A supervisor-owned process-only listener is busy on the agent's behalf. It must not make the
   // composer look like an idle captain turn while the owning agent is offline.
