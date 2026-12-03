@@ -323,7 +323,9 @@ function actionsHtml(board) {
 function clientHtml(board) {
   const key = escapeHtml(board.key);
   if (editingClient === board.key) {
-    return `<form class="client-edit" data-client-key="${key}"><label>Client<input name="client" aria-label="Client for ${escapeHtml(board.title)}" value="${escapeHtml(clientDraft)}" maxlength="64" list="clientSuggestions" autocomplete="off"${savingClient ? " disabled" : ""}></label><button type="submit"${savingClient ? " disabled" : ""}>${savingClient ? "Saving…" : "Save"}</button><button type="button" data-client-cancel${savingClient ? " disabled" : ""}>Cancel</button></form>`;
+    const list = [...new Set([...(managedClients || serverClients || []), ...(board.client ? [board.client] : [])])];
+    const options = ['<option value="">No client</option>', ...list.map((name) => `<option value="${escapeHtml(name)}"${name === (clientDraft || board.client || "") ? " selected" : ""}>${escapeHtml(name)}</option>`)].join("");
+    return `<form class="client-edit" data-client-key="${key}"><label>Client<select name="client" aria-label="Client for ${escapeHtml(board.title)}"${savingClient ? " disabled" : ""}>${options}</select></label><button type="submit"${savingClient ? " disabled" : ""}>${savingClient ? "Saving…" : "Save"}</button><button type="button" data-client-cancel${savingClient ? " disabled" : ""}>Cancel</button></form>`;
   }
   return `<button type="button" class="client-chip" data-client-edit="${key}" aria-label="Edit client for ${escapeHtml(board.title)}">${escapeHtml(board.client || "No client")}</button>`;
 }
@@ -336,14 +338,28 @@ function waitingOn(board) {
 }
 
 // Tagged people are always visible on the card (Zach 2026-11-22), not only through the People filter.
+// Gibson 2026-11-23: a custom tag ("Response needs review before sending") says what's needed,
+// so it shows on the card next to the @names instead of only inside Edit tags.
+const SYSTEM_TAGS = new Set(["needs-input", "needs input", "board", "fusion-hub", "working", "done"]);
+function customTags(board) {
+  const people = new Set((serverPeople || []).map((name) => String(name).toLowerCase()));
+  const client = String(board.client || "").toLowerCase();
+  return (board.tags || []).filter((tag) => {
+    const low = String(tag).trim().toLowerCase();
+    return low && !people.has(low) && !SYSTEM_TAGS.has(low) && low !== client && !low.includes(":");
+  });
+}
+
 function taggedHtml(board) {
   const names = waitingOn(board);
-  if (!names) return "";
-  const chips = names
-    .split(", ")
+  const custom = customTags(board);
+  if (!names && !custom.length) return "";
+  const chips = (names ? names.split(", ") : [])
     .map((name) => `<span class="person-chip">@${escapeHtml(name)}</span>`)
     .join("");
-  return `<p class="tagged-people"><span class="tagged-label">${isNeedsInput(board) ? "Waiting on" : "Tagged"}</span>${chips}</p>`;
+  const notes = custom.map((tag) => `<span class="note-chip">${escapeHtml(tag)}</span>`).join("");
+  const label = names ? (isNeedsInput(board) ? "Waiting on" : "Tagged") : "Tags";
+  return `<p class="tagged-people"><span class="tagged-label">${label}</span>${chips}${notes}</p>`;
 }
 
 function boardHtml(board) {
@@ -1039,16 +1055,74 @@ function setNotifyPanelOpen(open) {
 }
 settingsToggle?.addEventListener("click", () => setNotifyPanelOpen(true));
 settingsClose?.addEventListener("click", () => setNotifyPanelOpen(false));
-function switchSettingsPanel(peersOpen) {
-  const notifications = document.getElementById("notifyPanel");
-  const connections = document.getElementById("peerPanel");
-  if (notifications) notifications.hidden = peersOpen;
-  if (connections) connections.hidden = !peersOpen;
-  document.getElementById("settingsNotifications")?.setAttribute("aria-pressed", String(!peersOpen));
-  document.getElementById("settingsPeers")?.setAttribute("aria-pressed", String(peersOpen));
+function switchSettingsPanel(which) {
+  const panel = which === true ? "peers" : which === false ? "notifications" : which;
+  const map = { notifications: "notifyPanel", peers: "peerPanel", clients: "clientsPanel" };
+  for (const [name, id] of Object.entries(map)) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = name !== panel;
+  }
+  document.getElementById("settingsNotifications")?.setAttribute("aria-pressed", String(panel === "notifications"));
+  document.getElementById("settingsPeers")?.setAttribute("aria-pressed", String(panel === "peers"));
+  document.getElementById("settingsClients")?.setAttribute("aria-pressed", String(panel === "clients"));
+  if (panel === "clients") void loadManagedClients();
 }
-document.getElementById("settingsNotifications")?.addEventListener("click", () => switchSettingsPanel(false));
-document.getElementById("settingsPeers")?.addEventListener("click", () => switchSettingsPanel(true));
+document.getElementById("settingsNotifications")?.addEventListener("click", () => switchSettingsPanel("notifications"));
+document.getElementById("settingsPeers")?.addEventListener("click", () => switchSettingsPanel("peers"));
+document.getElementById("settingsClients")?.addEventListener("click", () => switchSettingsPanel("clients"));
+
+// Managed client list (Settings > Clients); the board client picker offers exactly this list.
+let managedClients = null;
+async function loadManagedClients() {
+  try {
+    const response = await fetch("/api/hub/clients", { cache: "no-store" });
+    const data = await response.json();
+    managedClients = Array.isArray(data.clients) ? data.clients : [];
+  } catch {
+    managedClients = managedClients || [];
+  }
+  renderManagedClients();
+}
+function renderManagedClients() {
+  const rows = document.getElementById("clientRows");
+  if (!rows) return;
+  rows.innerHTML = (managedClients || [])
+    .map((name) => `<div class="client-row"><span>${escapeHtml(name)}</span><button type="button" class="act" data-client-remove="${escapeHtml(name)}">Remove</button></div>`)
+    .join("") || '<p class="meta">No clients yet.</p>';
+}
+async function changeManagedClients(body) {
+  const status = document.getElementById("clientStatus");
+  try {
+    const response = await fetch("/api/hub/clients", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not save");
+    managedClients = data.clients;
+    if (status) status.hidden = true;
+  } catch (error) {
+    if (status) {
+      status.hidden = false;
+      status.textContent = String(error instanceof Error ? error.message : error);
+    }
+  }
+  renderManagedClients();
+}
+document.getElementById("clientAddForm")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = /** @type {HTMLInputElement | null} */ (document.getElementById("clientAddInput"));
+  const name = input?.value.trim();
+  if (!name) return;
+  if (input) input.value = "";
+  void changeManagedClients({ add: name });
+});
+document.addEventListener("click", (event) => {
+  const button = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (event.target).closest?.("[data-client-remove]"));
+  if (button) void changeManagedClients({ remove: button.dataset.clientRemove || "" });
+});
+void loadManagedClients();
 settings?.addEventListener("close", () => {
   settingsToggle?.setAttribute("aria-expanded", "false");
   settingsToggle?.focus();
@@ -1226,7 +1300,107 @@ retry?.addEventListener("click", () => {
   return refresh({ resetLimit: true });
 });
 
+// Jobs tab: a read-only view of running agent jobs from the configured feed (/api/hub/jobs).
+const tabJobs = /** @type {HTMLButtonElement | null} */ (document.getElementById("tabJobs"));
+const jobsPanel = document.getElementById("jobsPanel");
+const jobsList = document.getElementById("jobsList");
+const jobsNote = document.getElementById("jobsNote");
+const countJobs = document.getElementById("countJobs");
+const hubMain = document.querySelector("main");
+
+/** @param {string | null | undefined} stamp */
+function jobAge(stamp) {
+  if (!stamp) return "";
+  const started = Date.parse(String(stamp).replace(" ", "T") + (/[zZ+]/.test(String(stamp)) ? "" : "Z"));
+  if (!Number.isFinite(started)) return "";
+  const minutes = Math.max(0, Math.round((Date.now() - started) / 60000));
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/** @param {string | null | undefined} stamp */
+function jobClock(stamp) {
+  const at = Date.parse(String(stamp || "").replace(" ", "T") + (/[zZ+]/.test(String(stamp)) ? "" : "Z"));
+  return Number.isFinite(at) ? new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+}
+
+/** @param {any} job */
+function jobCard(job) {
+  // One compact row per job; click it to see the detail (50 running jobs stay scannable).
+  const meta = [job.client, job.stage, job.model].filter(Boolean).map((v) => escapeHtml(String(v))).join(" · ");
+  const steps = (Array.isArray(job.steps) ? job.steps : []).slice(0, 10).map((step) => {
+    const took = step.finished ? jobAge2(step.started, step.finished) : "";
+    return `<tr><td>${escapeHtml(jobClock(step.started))}</td><td>${escapeHtml(String(step.state || ""))}` +
+      `${step.exit_code !== null && step.exit_code !== undefined && step.exit_code !== 0 ? ` (exit ${escapeHtml(String(step.exit_code))})` : ""}` +
+      `${took ? `<br><span class="meta">${escapeHtml(took)}</span>` : ""}</td>` +
+      `<td>${escapeHtml(String(step.what || ""))}${step.output ? `<br><span class="meta">${escapeHtml(String(step.output))}</span>` : ""}` +
+      `${step.agent ? `<br><span class="meta">${escapeHtml(String(step.agent))}</span>` : ""}</td></tr>`;
+  }).join("");
+  return `<li class="job-row"><details><summary><span class="job-title">${escapeHtml(String(job.title || job.job || "Job"))}</span>` +
+    `<span class="meta job-meta">${meta}</span><span class="meta job-age">${escapeHtml(jobAge(job.started))}</span></summary>` +
+    `<div class="job-detail">${jobFields(job)}` +
+    `<table class="job-steps"><thead><tr><th>Time</th><th>Result</th><th>Step</th></tr></thead><tbody>${steps}</tbody></table></div></details></li>`;
+}
+
+/** @param {any} job  Generic label -> value details from the feed (e.g. models, project, id). */
+function jobFields(job) {
+  const fields = job && typeof job.fields === "object" && job.fields ? Object.entries(job.fields) : [];
+  if (!fields.length) return `<p class="meta">${escapeHtml(String(job.job || ""))}</p>`;
+  return `<dl class="job-fields">${fields.map(([k, v]) => `<dt>${escapeHtml(String(k))}</dt><dd>${escapeHtml(String(v))}</dd>`).join("")}</dl>`;
+}
+
+/** @param {string} a @param {string} b */
+function jobAge2(a, b) {
+  const x = Date.parse(String(a).replace(" ", "T") + "Z");
+  const y = Date.parse(String(b).replace(" ", "T") + "Z");
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return "";
+  const sec = Math.max(0, Math.round((y - x) / 1000));
+  return sec < 90 ? `${sec}s` : `${Math.round(sec / 60)} min`;
+}
+
+async function loadJobs() {
+  if (!jobsList || !jobsNote) return;
+  jobsNote.textContent = "Loading…";
+  try {
+    const response = await fetch("/api/hub/jobs", { cache: "no-store" });
+    const data = await response.json();
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (countJobs) countJobs.textContent = jobs.length ? String(jobs.length) : "";
+    const open = new Set(Array.from(jobsList.querySelectorAll("details[open]")).map((d) => d.dataset.job));
+    jobsList.innerHTML = jobs.map(jobCard).join("");
+    jobsList.querySelectorAll("details").forEach((d, i) => {
+      d.dataset.job = String(jobs[i]?.job || i);
+      if (open.has(d.dataset.job)) d.open = true;
+    });
+    jobsNote.textContent = data.configured === false ? "No jobs feed is configured on this hub."
+      : data.error ? String(data.error)
+      : jobs.length ? `Updated ${new Date().toLocaleTimeString()}` : "Nothing running right now.";
+  } catch {
+    jobsNote.textContent = "Could not load jobs.";
+  }
+}
+
+function showJobs(on) {
+  if (!jobsPanel || !hubMain) return;
+  jobsPanel.hidden = !on;
+  hubMain.classList.toggle("jobs-mode", on);
+  tabJobs?.setAttribute("aria-pressed", on ? "true" : "false");
+  if (on) {
+    for (const tab of [tabOpen, tabNeedsInput, tabClosed, tabCancelled]) tab?.setAttribute("aria-pressed", "false");
+    void loadJobs();
+  }
+}
+
+tabJobs?.addEventListener("click", () => showJobs(true));
+document.getElementById("jobsRefresh")?.addEventListener("click", () => void loadJobs());
+
 function switchTab(nextTab) {
+  if (hubMain?.classList.contains("jobs-mode")) {
+    showJobs(false);
+    if (showing === nextTab) {
+      render();
+      return;
+    }
+  }
   if (showing === nextTab && !search.value.trim() && !tagFilter.value && !includeClosed?.checked) return;
   clearTimeout(searchDebounceTimer);
   searchDebounceTimer = undefined;
@@ -1373,13 +1547,12 @@ document.addEventListener("click", async (event) => {
   clientEditIsPeer = Boolean(board.source);
   clientDraft = board.client || "";
   render();
-  const input = /** @type {HTMLInputElement | null} */ (document.querySelector(".client-edit input"));
+  const input = /** @type {HTMLSelectElement | null} */ (document.querySelector(".client-edit select"));
   input?.focus();
-  input?.select();
 });
 document.addEventListener("input", (event) => {
   const input = /** @type {HTMLInputElement} */ (event.target);
-  if (input.matches?.(".client-edit input")) clientDraft = input.value;
+  if (input.matches?.(".client-edit input, .client-edit select")) clientDraft = input.value;
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && editingClient && !savingClient) {
@@ -1448,4 +1621,25 @@ document.addEventListener("click", (event) => {
   if (String(window.getSelection?.() || "").trim()) return;
   const open = /** @type {HTMLAnchorElement | null} */ (card.querySelector("a.act.primary[href]"));
   if (open) location.href = open.href;
+});
+
+// Per-viewer dark/light toggle (remembered in this browser only; the hub's configured theme stays the default).
+const themeToggle = document.getElementById("themeToggle");
+function applyUserTheme(dark) {
+  if (dark) document.documentElement.dataset.userTheme = "dark";
+  else delete document.documentElement.dataset.userTheme;
+  if (themeToggle) {
+    themeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
+    themeToggle.textContent = dark ? "Light" : "Dark";
+  }
+}
+applyUserTheme(document.documentElement.dataset.userTheme === "dark");
+themeToggle?.addEventListener("click", () => {
+  const dark = document.documentElement.dataset.userTheme !== "dark";
+  applyUserTheme(dark);
+  try {
+    localStorage.setItem("lavish-hub-theme", dark ? "dark" : "light");
+  } catch {
+    /* storage unavailable: the toggle still applies for this page */
+  }
 });

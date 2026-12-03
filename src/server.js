@@ -514,7 +514,30 @@ export async function serve({
   const notifySettingsStore = createNotifySettingsStore(path.dirname(stateFile), {
     seedPeople: String(env[NOTIFY_PEOPLE_ENV] ?? process.env[NOTIFY_PEOPLE_ENV] ?? ""),
   });
+  // Managed client list (Zach 2026-11-23): one editable list in Settings instead of
+  // "every client name ever typed on a board". Seeds once from existing board clients.
+  const clientsFile = path.join(path.dirname(stateFile), "hub-clients.json");
+  async function readManagedClients() {
+    try {
+      const data = JSON.parse(await readFile(clientsFile, "utf8"));
+      return Array.isArray(data.clients) ? data.clients.map(String) : null;
+    } catch {
+      return null;
+    }
+  }
+  async function writeManagedClients(clients) {
+    const unique = [...new Map(clients.map((c) => String(c).trim()).filter(Boolean).map((c) => [c.toLowerCase(), c])).values()]
+      .sort((a, b) => a.localeCompare(b));
+    const tmp = `${clientsFile}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify({ clients: unique }, null, 2));
+    await rename(tmp, clientsFile);
+    return unique;
+  }
   const events = new EventEmitter();
+  // Each open board's agent long-poll holds one feedback/ended/browser-disconnected listener
+  // until it is answered or closed (cleanup() removes it). With more than 10 boards being
+  // watched at once Node logged MaxListenersExceededWarning; it is concurrency, not a leak.
+  events.setMaxListeners(0);
   const watchers = new Map();
   const activePolls = new Map();
   const deliveredFeedback = new Set();
@@ -1994,6 +2017,40 @@ export async function serve({
     }
   });
 
+  app.get("/api/hub/clients", async (_req, res, next) => {
+    try {
+      let clients = await readManagedClients();
+      if (!clients) {
+        const view = await queryHub({ peers: false });
+        clients = await writeManagedClients(view.clients || []);
+      }
+      res.json({ clients });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/hub/clients", async (req, res, next) => {
+    try {
+      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+        res.status(403).json({ error: "cross-origin client list write rejected" });
+        return;
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      let clients = (await readManagedClients()) || [];
+      const name = String(body.add ?? body.remove ?? "").trim().slice(0, 64);
+      if (!name) {
+        res.status(400).json({ error: "Name a client to add or remove" });
+        return;
+      }
+      if (Object.hasOwn(body, "add")) clients = [...clients, name];
+      else clients = clients.filter((c) => c.toLowerCase() !== name.toLowerCase());
+      res.json({ clients: await writeManagedClients(clients) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get("/api/hub/notifications", async (_req, res, next) => {
     try {
       const current = await notifySettingsStore.get();
@@ -2037,6 +2094,28 @@ export async function serve({
       }
       next(error);
     }
+  });
+
+  // Jobs tab (Zach 2026-11-23): running agent jobs, from an operator-configured read-only feed
+  // command that prints {"jobs": [...]} JSON. Unset -> the tab says it is not configured.
+  app.get("/api/hub/jobs", async (_req, res) => {
+    const command = process.env.LAVISH_JOBS_COMMAND;
+    if (!command) return res.json({ jobs: [], configured: false });
+    const child = spawn("bash", ["-c", command], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    child.stdout.on("data", (chunk) => {
+      if (out.length < 2_000_000) out += chunk;
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      try {
+        const data = JSON.parse(out);
+        res.json({ configured: true, ...data });
+      } catch {
+        res.status(502).json({ configured: true, jobs: [], error: "Jobs feed returned no data" });
+      }
+    });
   });
 
   app.get("/api/hub", async (req, res, next) => {
